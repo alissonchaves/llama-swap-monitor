@@ -17,7 +17,7 @@ A single-page, real-time monitoring dashboard for a llama-swap server. It shows 
 - **System card** — CPU (per-core) and RAM.
 - **Server telemetry** — CPU temperature, data-partition usage, and network throughput.
 - **Activity** — histograms, throughput, session tokens, completed requests, error rate, latency, cache coverage, in-flight requests, and paginated history.
-- **User / origin** — generic header detection with username → email → full name → IP fallback.
+- **User / origin** — generic header detection with username → email → full name → IP fallback when the upstream activity API provides safe request headers.
 - **Live logs** — streamed proxy/upstream logs with level coloring, source filter, wrap toggle, and a **follow** button that pins to the newest lines.
 - A **generating…** indicator that pulses while a request is in flight.
 
@@ -142,7 +142,7 @@ The volume keeps the accumulated power database across container recreations. GP
 
 ## Notes
 
-- No authentication — it binds to `0.0.0.0` like llama-swap itself. Fine for a trusted LAN; **don't expose the port to the internet.**
+- No authentication — it binds to `0.0.0.0` like llama-swap itself. Fine for a trusted LAN; **don't expose the port to the internet.** The prompt-bearing llama-swap capture route (`/api/captures/...`) is deliberately blocked by this proxy and is never forwarded. Protect the llama-swap upstream itself separately if it is reachable by untrusted clients.
 - llama-swap swaps are always **request-driven**: it only loads a different model when a client asks for one. If you see frequent swapping, it's your client requesting multiple models (e.g. a main model plus a separate small/title model) — not this dashboard, which is swap-safe by design.
 - `serve.py` streams the SSE log/event feed unbuffered so logs appear in real time.
 

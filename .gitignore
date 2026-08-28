@@ -3,5 +3,6 @@ __pycache__/
 *.log
 .DS_Store
 *.bak*
+security-live-data*.json
 power.db
 power.db-*

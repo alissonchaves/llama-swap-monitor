@@ -30,8 +30,20 @@ UPSTREAM = os.environ.get("LLAMA_SWAP_UPSTREAM", "http://localhost:8081").rstrip
 # reading /slots can never trigger a model load/swap. llama-swap assigns each model
 # a fresh port (${PORT}), so the port is resolved per-request from /running rather
 # than hardcoded (see _current_upstream).
-# Path prefixes proxied to llama-swap; everything else is served as a local file.
-PROXY_PREFIXES = ("/api/", "/v1/", "/logs", "/running", "/health", "/unload", "/upstream", "/metrics")
+# Read-only llama-swap routes required by index.html. Keep this an explicit
+# allowlist: the monitor must not become a general-purpose llama-swap proxy.
+PROXY_ROUTES = {
+    "/api/events",
+    "/api/metrics/activity",
+    "/api/metrics/stats",
+    "/api/performance",
+    "/running",
+}
+SAFE_IDENTITY_HEADERS = {
+    "x-openwebui-user-name", "x-openwebui-user-email",
+    "x-openwebui-user-id", "x-forwarded-for", "x-real-ip",
+    "forwarded", "user-agent",
+}
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Rig label shown in the page/tab title. Defaults to this machine's hostname;
 # set RIG_NAME to override (e.g. a friendly name). The word "monitor" is kept as
@@ -363,7 +375,165 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return {}
 
     def _is_proxied(self):
-        return any(self.path == p or self.path.startswith(p) for p in PROXY_PREFIXES)
+        return self.path.split("?", 1)[0] in PROXY_ROUTES
+
+    @staticmethod
+    def _is_capture_route(route):
+        """Capture records contain users' prompts and must never be proxied.
+
+        llama-swap's capture endpoint is an administrative/debug endpoint, but
+        this monitor is commonly bound to a LAN address without authentication.
+        Keep the check exact so similarly-named API routes are unaffected.
+        """
+        return route == "/api/captures" or route.startswith("/api/captures/")
+
+    @staticmethod
+    def _is_single_capture_route(route):
+        """Only individual capture lookups can be reduced to safe metadata."""
+        return bool(re.fullmatch(r"/api/captures/[^/]+", route))
+
+    def _capture_metadata(self):
+        """Return identity headers without forwarding prompt-bearing captures."""
+        try:
+            with urllib.request.urlopen(UPSTREAM + self.path, timeout=5) as resp:
+                capture = json.load(resp)
+        except urllib.error.HTTPError as e:
+            self.send_error(e.code, "not found" if e.code == 404 else "upstream error")
+            return
+        except Exception:
+            self.send_error(502, "upstream unreachable")
+            return
+
+        # These are the only headers the dashboard uses for user/origin display.
+        # Never return req_body, resp_body, or arbitrary headers from a capture.
+        safe_headers = {
+            key: value for key, value in (capture.get("req_headers") or {}).items()
+            if key.lower() in SAFE_IDENTITY_HEADERS and isinstance(value, (str, int, float, bool))
+        }
+        self._json({"id": capture.get("id"), "req_headers": safe_headers})
+
+    @staticmethod
+    def _activity_row(row):
+        """Keep only fields rendered by index.html."""
+        tokens = row.get("tokens") or {}
+        return {
+            "id": row.get("id"),
+            "timestamp": row.get("timestamp"),
+            "model": row.get("model"),
+            "resp_status_code": row.get("resp_status_code"),
+            "duration_ms": row.get("duration_ms"),
+            "has_capture": bool(row.get("has_capture")),
+            "tokens": {key: tokens.get(key) for key in (
+                "input_tokens", "output_tokens", "cache_tokens",
+                "prompt_per_second", "tokens_per_second") if key in tokens},
+        }
+
+    @staticmethod
+    def _safe_running_item(item):
+        """Replace the raw launch command with the fields rendered by the UI."""
+        cmd = item.get("cmd") or ""
+        ctx = re.search(r"(?:--ctx-size|-c)\s+(\d+)", cmd)
+        parallel = re.search(r"(?:--parallel|-np|LLAMA_ARG_N_PARALLEL=)\s*(\d+)", cmd)
+        model = item.get("model") or item.get("id")
+        return {
+            "id": model,
+            "model": model,
+            "name": item.get("name") or model,
+            "state": item.get("state"),
+            "ttl": item.get("ttl"),
+            "context_size": int(ctx.group(1)) if ctx else None,
+            "parallel": int(parallel.group(1)) if parallel else None,
+        }
+
+    @classmethod
+    def _safe_json(cls, route, data):
+        if route == "/api/metrics/activity":
+            return {key: data.get(key) for key in ("limit", "page", "total", "total_pages")
+                    if key in data} | {"data": [cls._activity_row(x) for x in (data.get("data") or [])]}
+        if route == "/api/metrics/stats":
+            return {
+                "total_requests": data.get("total_requests", 0),
+                "prompt_histogram": cls._histogram(data.get("prompt_histogram")),
+                "gen_histogram": cls._histogram(data.get("gen_histogram") or data.get("generation_histogram")),
+            }
+        if route == "/api/performance":
+            gpus = []
+            for g in data.get("gpu_stats") or []:
+                gpus.append({key: g.get(key) for key in (
+                    "id", "name", "gpu_util_pct", "mem_total_mb", "mem_used_mb",
+                    "mem_util_pct", "power_draw_w", "temp_c", "fan_speed_pct", "timestamp")})
+            systems = []
+            for s in data.get("sys_stats") or []:
+                systems.append({key: s.get(key) for key in (
+                    "cpu_util_per_core", "mem_total_mb", "mem_used_mb", "timestamp")})
+            return {"enabled": bool(data.get("enabled")), "gpu_stats": gpus, "sys_stats": systems}
+        if route == "/running":
+            return {"running": [cls._safe_running_item(x) for x in (data.get("running") or [])]}
+        return data
+
+    @staticmethod
+    def _histogram(value):
+        value = value or {}
+        return {key: value.get(key) for key in ("bins", "min", "max") if key in value}
+
+    @staticmethod
+    def _safe_energy(data):
+        return {key: data.get(key) for key in (
+            "gpu_w", "cpu_w", "dram_w", "sys_w", "base_w", "psu_eff",
+            "sys_wh", "sys_cost", "rate", "busy_wh", "idle_wh",
+            "busy_cost", "idle_cost", "busy_s", "idle_s", "busy_util")
+                if key in data}
+
+    @staticmethod
+    def _safe_slots(data):
+        result = []
+        for slot in data if isinstance(data, list) else []:
+            item = {key: slot.get(key) for key in (
+                "is_processing", "is_waiting", "state", "status",
+                "n_prompt_tokens", "n_ctx", "n_decoded",
+                "id_task", "id", "id_slot") if key in slot}
+            next_token = slot.get("next_token")
+            if isinstance(next_token, list) and next_token:
+                token = next_token[0]
+                if isinstance(token, dict) and "n_decoded" in token:
+                    item["next_token"] = [{"n_decoded": token["n_decoded"]}]
+            result.append(item)
+        return result
+
+    @staticmethod
+    def _safe_inflight(value):
+        def one(row):
+            headers = {key: val for key, val in (row.get("req_headers") or {}).items()
+                       if key.lower() in SAFE_IDENTITY_HEADERS and isinstance(val, (str, int, float, bool))}
+            return {key: row.get(key) for key in ("id", "timestamp", "model", "method", "req_path", "remote_ip")
+                    if key in row} | {"req_headers": headers}
+        if isinstance(value, dict) and isinstance(value.get("requests"), list):
+            return {"requests": [one(x) for x in value["requests"]]}
+        if isinstance(value, dict) and isinstance(value.get("request"), dict):
+            return {"request": one(value["request"]), **{k: value[k] for k in ("operation", "id") if k in value}}
+        return value
+
+    @classmethod
+    def _safe_event(cls, envelope):
+        event_type = envelope.get("type")
+        if event_type == "logData":
+            return None
+        if event_type not in {"activity", "modelStatus", "metrics", "inflight"}:
+            return None
+        if event_type == "activity":
+            return {"type": event_type, "data": ""}
+        try:
+            raw = envelope.get("data")
+            data = json.loads(raw) if isinstance(raw, str) else raw
+            if event_type == "modelStatus":
+                data = [cls._safe_running_item(x) for x in (data or [])]
+            elif event_type == "metrics":
+                data = [cls._activity_row(x) for x in (data or [])]
+            else:
+                data = cls._safe_inflight(data)
+            return {"type": event_type, "data": json.dumps(data, separators=(",", ":"))}
+        except (TypeError, ValueError):
+            return None
 
     def _current_upstream(self, model_id=None):
         """Base URL of the currently-loaded llama-server, or None if none is
@@ -497,7 +667,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                            "gpus": gpus,
                            "vram_mb": sum(g["vram_mb"] for g in gpus),
                            "util_pct": max((g["util_pct"] for g in gpus), default=0)})
-        self._json({"models": result})
+        self._json({"models": [{key: item.get(key) for key in (
+            "id", "name", "uptime_s", "vram_mb", "util_pct")}
+            for item in result]})
 
     def _system_info(self):
         model = "unknown CPU"
@@ -553,8 +725,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     tx += int(values[8])
         except (OSError, ValueError):
             pass
+        disk = {key: disk_data.get(key) for key in ("path", "used_bytes", "total_bytes")
+                if key in disk_data}
         self._json({"cpu_temp_c": max(temps) if temps else None,
-                    "disk": disk_data, "network": {"rx_bytes": rx, "tx_bytes": tx}})
+                    "disk": disk, "network": {"rx_bytes": rx, "tx_bytes": tx}})
 
     def _gpu_limits(self):
         limits = {}
@@ -622,6 +796,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         route = self.path.split("?", 1)[0]
+        if self._is_capture_route(route):
+            if self._is_single_capture_route(route):
+                self._capture_metadata()
+            else:
+                # Do not expose the capture collection or nested/raw routes.
+                self.send_error(404, "not found")
+            return
         if route == "/_swebench":
             self._swebench()
             return
@@ -650,7 +831,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             self._proxy("GET", target=base + "/slots")
         elif route == "/_energy":
-            self._json(self.meter.snapshot() if self.meter else {})
+            self._json(self._safe_energy(self.meter.snapshot()) if self.meter else {})
         elif self._is_proxied():
             self._proxy("GET")
         elif route == "/" or route == "/index.html":
@@ -664,6 +845,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = self.path.split("?", 1)[0]
+        if self._is_capture_route(route):
+            self.send_error(404, "not found")
+            return
         if route == "/_energy/rate":
             if not self.meter:
                 self._json({"error": "no meter"}, 503); return
@@ -675,14 +859,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if r < 0:
                 self._json({"error": "rate must be >= 0"}, 400); return
             self.meter.set_rate(r)
-            self._json(self.meter.snapshot())
+            self._json(self._safe_energy(self.meter.snapshot()))
         elif route == "/_energy/reset":
             if not self.meter:
                 self._json({"error": "no meter"}, 503); return
             self.meter.reset()
-            self._json(self.meter.snapshot())
-        elif self._is_proxied():
-            self._proxy("POST")
+            self._json(self._safe_energy(self.meter.snapshot()))
         else:
             self.send_error(404, "not found")
 
@@ -729,24 +911,59 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
             self.end_headers()
-            self._pump(resp)
+            self._pump(resp, sanitize=self.path.split("?", 1)[0] == "/api/events")
         else:
             body = resp.read()
+            route = self.path.split("?", 1)[0]
+            if resp.status == 200 and (route in {
+                    "/api/metrics/activity", "/api/metrics/stats",
+                    "/api/performance", "/running"} or target):
+                try:
+                    data = json.loads(body)
+                    body = json.dumps(self._safe_slots(data) if target else self._safe_json(route, data)).encode()
+                except (TypeError, ValueError):
+                    self.send_error(502, "invalid upstream JSON")
+                    resp.close()
+                    return
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
-    def _pump(self, resp):
+    def _pump(self, resp, sanitize=False):
         """Relay an SSE stream line-by-line until the client goes away."""
         try:
+            event = []
             for line in resp:            # yields on each newline as data arrives
-                self.wfile.write(line)
-                if line == b"\n":         # blank line = end of an SSE event -> flush
+                if not sanitize:
+                    self.wfile.write(line)
+                    if line == b"\n":
+                        self.wfile.flush()
+                    continue
+                event.append(line)
+                if line != b"\n":
+                    continue
+                out = self._sanitize_sse_event(event)
+                if out:
+                    self.wfile.write(out)
                     self.wfile.flush()
+                event = []
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
             resp.close()
+
+    @classmethod
+    def _sanitize_sse_event(cls, lines):
+        data_lines = [line[5:].strip() for line in lines if line.startswith(b"data:")]
+        if not data_lines:
+            return b""
+        try:
+            envelope = cls._safe_event(json.loads(b"".join(data_lines)))
+            if not envelope:
+                return b""
+            return b"data: " + json.dumps(envelope, separators=(",", ":")).encode() + b"\n\n"
+        except (TypeError, ValueError):
+            return b""
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):

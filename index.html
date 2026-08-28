@@ -891,8 +891,8 @@ function renderContextRows(){
     track.appendChild(fill);
     const resource=S.modelResources[m.id]||{};
     const resourceLine=document.createElement("div"); resourceLine.className="model-resource";
-    const vram=document.createElement("span"); vram.innerHTML="VRAM <b>"+(resource.vram_mb!=null&&resource.pid?((resource.vram_mb/1024).toFixed(1)+" GB"):"—")+"</b>";
-    const gpu=document.createElement("span"); gpu.innerHTML="GPU <b>"+(resource.pid!=null?(Number(resource.util_pct||0).toFixed(0)+"%"):"—")+"</b>";
+    const vram=document.createElement("span"); vram.innerHTML="VRAM <b>"+(resource.vram_mb!=null?((resource.vram_mb/1024).toFixed(1)+" GB"):"—")+"</b>";
+    const gpu=document.createElement("span"); gpu.innerHTML="GPU <b>"+(resource.util_pct!=null?(Number(resource.util_pct||0).toFixed(0)+"%"):"—")+"</b>";
     resourceLine.append(vram,gpu);
     const meta=modelActivitySummary(m.id);
     const process=document.createElement("div"); process.className="model-resource";
@@ -1255,7 +1255,7 @@ async function resyncRunning(){
     const signature = a => a.map(m=>(m.model||m.id)+":"+(m.state||"")).sort().join("|");
     const metadataMissing=loaded.some(m=>{
       const old=S.loadedModels.find(x=>x.id===(m.model||m.id));
-      return !old||old.cmd!==m.cmd||(old.parallel??null)!==(modelParallel(m.cmd)??null);
+      return !old||(old.parallel??null)!==(m.parallel??null)||(old.context_size??null)!==(m.context_size??null);
     });
     if(signature(loaded)!==signature(S.loadedModels) || (cur&&cur.id)!==(S.running&&S.running.id) || metadataMissing){
       if(S.running && (!cur || cur.id!==S.running.id)){
@@ -1263,9 +1263,9 @@ async function resyncRunning(){
         S.lastSwapAt=Date.now();
         S.lastSwapModel=cur&&cur.id||S.running.id;
       }
-      S.loadedModels=loaded.map(m=>({id:m.model||m.id,name:m.name||m.model||m.id,state:m.state,cmd:m.cmd,ttl:m.ttl,parallel:modelParallel(m.cmd)}));
+      S.loadedModels=loaded.map(m=>({id:m.model||m.id,name:m.name||m.model||m.id,state:m.state,ttl:m.ttl,parallel:m.parallel,context_size:m.context_size}));
       S.running=cur;
-      loaded.forEach(m=>{ const mm=/--ctx-size\s+(\d+)/.exec(m.cmd||""); if(mm) S.ctxById[m.model||m.id]=parseInt(mm[1],10); });
+      loaded.forEach(m=>{ if(m.context_size) S.ctxById[m.model||m.id]=m.context_size; });
       renderTiles();
     }
   }catch{}
@@ -1309,7 +1309,7 @@ function onModels(arr){
     S.lastSwapAt=Date.now();
     S.lastSwapModel=run&&run.id||S.running.id;
   }
-  loaded.forEach(m=>{m.parallel=modelParallel(m.cmd);});
+  loaded.forEach(m=>{m.parallel=m.parallel??modelParallel(m.cmd);});
   S.loadedModels=loaded;
   S.running=run||null;
   renderTiles();
@@ -1478,8 +1478,7 @@ async function fetchCtx(){
     const r=await fetch("/running",{cache:"no-store"}); if(!r.ok)return;
     const d=await r.json();
     (d.running||[]).forEach(m=>{
-      const mm=/--ctx-size\s+(\d+)/.exec(m.cmd||"");
-      if(mm) S.ctxById[m.model]=parseInt(mm[1],10);
+      if(m.context_size) S.ctxById[m.model]=m.context_size;
     });
     renderTiles();
   }catch{}
