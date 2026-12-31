@@ -66,6 +66,24 @@ python3 serve.py --port 9000 --host 127.0.0.1
 
 Then open `http://<rig-ip>:8090/`.
 
+### Run the published Docker image
+
+Each push to `main` publishes the `linux/amd64` image to GitHub Container
+Registry with `latest`, `main`, and commit-SHA tags:
+
+```bash
+docker pull ghcr.io/alissonchaves/llama-swap-monitor:latest
+docker run -d --name llama-swap-monitor \
+  -p 8090:8090 \
+  -e LLAMA_SWAP_UPSTREAM=http://host.docker.internal:8081 \
+  -v llama-swap-monitor-data:/app/data \
+  ghcr.io/alissonchaves/llama-swap-monitor:latest
+```
+
+When llama-swap runs in another container, set `LLAMA_SWAP_UPSTREAM` to its
+reachable container URL and use `-e LLAMA_SWAP_CONTAINER=<container-name>` if
+the monitor should inspect host/container GPU resources.
+
 ### Run it as a service (systemd, always-on)
 
 A user unit is included. Edit the paths in `llama-dashboard.service` if you didn't clone to `~/dashboard`, then:
