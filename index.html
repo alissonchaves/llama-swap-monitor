@@ -549,7 +549,10 @@ function hideDialog(){
 
 /* ---------- state ---------- */
 const TPS_SANE = 5000;     // llama-swap emits 1e6 t/s sentinel for 1-token replies
-const IDENTITY_CACHE_KEY = "llama-swap-monitor.identity.v1";
+const IDENTITY_DB_NAME = "llama-swap-monitor";
+const IDENTITY_DB_STORE = "request-identities";
+const LEGACY_IDENTITY_CACHE_KEY = "llama-swap-monitor.identity.v1";
+let identityDbPromise;
 const IDENTITY_HEADER_NAMES = new Set([
   "x-openwebui-user-name", "x-openwebui-user-email", "x-openwebui-user-id",
   "x-forwarded-for", "x-real-ip", "forwarded", "user-agent"
@@ -562,20 +565,25 @@ function safeIdentityHeaders(headers){
     ["string","number","boolean"].includes(typeof value)
   ));
 }
-function persistIdentityHeaders(){
-  try{
-    const ids=Object.keys(S.captureHeaders);
-    while(ids.length>500) delete S.captureHeaders[ids.shift()];
-    localStorage.setItem(IDENTITY_CACHE_KEY,JSON.stringify(S.captureHeaders));
-  }catch(e){}
+function identityDb(){
+  if(!("indexedDB" in window)) return Promise.reject(new Error("IndexedDB unavailable"));
+  if(!identityDbPromise) identityDbPromise=new Promise((resolve,reject)=>{
+    const request=indexedDB.open(IDENTITY_DB_NAME,1);
+    request.onupgradeneeded=()=>{
+      if(!request.result.objectStoreNames.contains(IDENTITY_DB_STORE))
+        request.result.createObjectStore(IDENTITY_DB_STORE,{keyPath:"id"});
+    };
+    request.onsuccess=()=>resolve(request.result);
+    request.onerror=()=>reject(request.error);
+  });
+  return identityDbPromise;
 }
-function restoreIdentityHeaders(){
+async function persistIdentityHeaders(id,headers){
   try{
-    const saved=JSON.parse(localStorage.getItem(IDENTITY_CACHE_KEY)||"{}");
-    if(!saved||typeof saved!=="object"||Array.isArray(saved)) return;
-    Object.entries(saved).slice(-500).forEach(([id,headers])=>{
-      S.captureHeaders[id]=safeIdentityHeaders(headers);
-    });
+    const db=await identityDb();
+    const tx=db.transaction(IDENTITY_DB_STORE,"readwrite");
+    tx.objectStore(IDENTITY_DB_STORE).put({id:String(id),headers:safeIdentityHeaders(headers)});
+    await new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);});
   }catch(e){}
 }
 
@@ -628,6 +636,32 @@ const S = {
   wrap: true,
   autoscroll: true,
 };
+async function restoreIdentityHeaders(){
+  try{
+    const db=await identityDb();
+    const tx=db.transaction(IDENTITY_DB_STORE,"readonly");
+    const rows=await new Promise((resolve,reject)=>{
+      const request=tx.objectStore(IDENTITY_DB_STORE).getAll();
+      request.onsuccess=()=>resolve(request.result||[]);
+      request.onerror=()=>reject(request.error);
+    });
+    rows.forEach(row=>{if(row&&row.id!=null) S.captureHeaders[row.id]=safeIdentityHeaders(row.headers);});
+    try{
+      const legacy=JSON.parse(localStorage.getItem(LEGACY_IDENTITY_CACHE_KEY)||"{}");
+      if(legacy&&typeof legacy==="object"&&!Array.isArray(legacy)){
+        const migrate=db.transaction(IDENTITY_DB_STORE,"readwrite");
+        Object.entries(legacy).forEach(([id,headers])=>{
+          const safe=safeIdentityHeaders(headers);
+          S.captureHeaders[id]=safe;
+          migrate.objectStore(IDENTITY_DB_STORE).put({id:String(id),headers:safe});
+        });
+        await new Promise((resolve,reject)=>{migrate.oncomplete=resolve;migrate.onerror=()=>reject(migrate.error);migrate.onabort=()=>reject(migrate.error);});
+        localStorage.removeItem(LEGACY_IDENTITY_CACHE_KEY);
+      }
+    }catch(e){}
+    renderActivityRows();
+  }catch(e){}
+}
 restoreIdentityHeaders();
 
 /* ---------- helpers ---------- */
@@ -853,10 +887,9 @@ async function loadCaptureHeaders(list){
   await Promise.all(pending.map(async m=>{
     try{
       const r=await fetch("/api/captures/"+encodeURIComponent(m.id),{cache:"no-store"});
-      if(r.ok){const d=await r.json(); S.captureHeaders[m.id]=safeIdentityHeaders(d.req_headers);}
+      if(r.ok){const d=await r.json(); S.captureHeaders[m.id]=safeIdentityHeaders(d.req_headers);await persistIdentityHeaders(m.id,d.req_headers);}
     }catch(e){} finally { S.captureLoading.delete(m.id); }
   }));
-  persistIdentityHeaders();
   renderActivityRows();
 }
 async function loadActivity(){
@@ -1372,9 +1405,7 @@ function onInflight(o){
   const rememberIdentity=q=>{
     if(!q||q.id==null||!q.req_headers||typeof q.req_headers!=="object") return;
     S.captureHeaders[q.id]=safeIdentityHeaders(q.req_headers);
-    // Keep this session cache bounded even on long-running dashboards.
-    const keys=Object.keys(S.captureHeaders);
-    while(keys.length>500) delete S.captureHeaders[keys.shift()];
+    persistIdentityHeaders(q.id,q.req_headers);
   };
   if(Array.isArray(o&&o.requests)){
     S.inflightRequests=o.requests;
@@ -1387,7 +1418,6 @@ function onInflight(o){
     rememberIdentity(o.request);
     S.inflightRequests=[...S.inflightRequests.filter(q=>q.id!==id),o.request];
   }
-  persistIdentityHeaders();
   // Incremental SSE events carry only the changed request, so calculate the
   // displayed count after applying the change (the old code was one event late).
   const n=S.inflightRequests.length;
