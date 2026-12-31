@@ -162,7 +162,7 @@ The volume keeps the accumulated power database across container recreations. GP
 
 - No authentication — it binds to `0.0.0.0` like llama-swap itself. Fine for a trusted LAN; **don't expose the port to the internet.** The prompt-bearing llama-swap capture route (`/api/captures/...`) is deliberately blocked by this proxy and is never forwarded. Protect the llama-swap upstream itself separately if it is reachable by untrusted clients.
 - llama-swap swaps are always **request-driven**: it only loads a different model when a client asks for one. If you see frequent swapping, it's your client requesting multiple models (e.g. a main model plus a separate small/title model) — not this dashboard, which is swap-safe by design.
-- If llama-swap captures are disabled, identity can only be retained for requests observed live in the current browser session; llama-swap's activity history does not keep request headers for older rows.
+- If llama-swap captures are disabled, identity is retained in the browser's local storage for up to 500 requests observed live by that browser; llama-swap's activity history does not keep request headers for older rows.
 - `serve.py` streams the SSE log/event feed unbuffered so logs appear in real time.
 
 ## Files
