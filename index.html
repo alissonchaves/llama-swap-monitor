@@ -1338,11 +1338,22 @@ function onMetrics(arr){
   renderTiles(); drawDecode();
 }
 function onInflight(o){
-  if(Array.isArray(o&&o.requests)) S.inflightRequests=o.requests;
+  const rememberIdentity=q=>{
+    if(!q||q.id==null||!q.req_headers||typeof q.req_headers!=="object") return;
+    S.captureHeaders[q.id]=q.req_headers;
+    // Keep this session cache bounded even on long-running dashboards.
+    const keys=Object.keys(S.captureHeaders);
+    while(keys.length>500) delete S.captureHeaders[keys.shift()];
+  };
+  if(Array.isArray(o&&o.requests)){
+    S.inflightRequests=o.requests;
+    o.requests.forEach(rememberIdentity);
+  }
   else if(o&&o.operation==="remove"&&o.id!=null){
     S.inflightRequests=S.inflightRequests.filter(q=>q.id!==o.id);
   } else if(o&&o.request){
     const id=o.request.id;
+    rememberIdentity(o.request);
     S.inflightRequests=[...S.inflightRequests.filter(q=>q.id!==id),o.request];
   }
   // Incremental SSE events carry only the changed request, so calculate the
