@@ -554,7 +554,7 @@ const IDENTITY_DB_STORE = "request-identities";
 const LEGACY_IDENTITY_CACHE_KEY = "llama-swap-monitor.identity.v1";
 let identityDbPromise;
 const IDENTITY_HEADER_NAMES = new Set([
-  "x-openwebui-user-name", "x-openwebui-user-email", "x-openwebui-user-id",
+  "x-openwebui-user-name", "x-openwebui-user-email",
   "x-forwarded-for", "x-real-ip", "forwarded", "user-agent"
 ]);
 
@@ -582,7 +582,7 @@ async function persistIdentityHeaders(id,headers){
   try{
     const db=await identityDb();
     const tx=db.transaction(IDENTITY_DB_STORE,"readwrite");
-    tx.objectStore(IDENTITY_DB_STORE).put({id:String(id),headers:safeIdentityHeaders(headers)});
+    tx.objectStore(IDENTITY_DB_STORE).put({id:String(id),user_origin:String(headers||"—")});
     await new Promise((resolve,reject)=>{tx.oncomplete=resolve;tx.onerror=()=>reject(tx.error);tx.onabort=()=>reject(tx.error);});
   }catch(e){}
 }
@@ -622,7 +622,7 @@ const S = {
   activity: [],           // completed request metrics from llama-swap
   activityHistory: [],    // full history used for per-model summaries
   inflightRequests: [],   // detailed live request rows from /api/events
-  captureHeaders: {},     // request headers loaded from completed request captures
+  captureIdentities: {},  // only the user/origin string displayed for completed requests
   captureLoading: new Set(),
   activityPage: 1,
   activityTotalPages: 1,
@@ -645,15 +645,18 @@ async function restoreIdentityHeaders(){
       request.onsuccess=()=>resolve(request.result||[]);
       request.onerror=()=>reject(request.error);
     });
-    rows.forEach(row=>{if(row&&row.id!=null) S.captureHeaders[row.id]=safeIdentityHeaders(row.headers);});
+    rows.forEach(row=>{
+      if(!row||row.id==null) return;
+      S.captureIdentities[row.id]=typeof row.user_origin==="string"?row.user_origin:requestIdentity(row.headers||{});
+    });
     try{
       const legacy=JSON.parse(localStorage.getItem(LEGACY_IDENTITY_CACHE_KEY)||"{}");
       if(legacy&&typeof legacy==="object"&&!Array.isArray(legacy)){
         const migrate=db.transaction(IDENTITY_DB_STORE,"readwrite");
         Object.entries(legacy).forEach(([id,headers])=>{
-          const safe=safeIdentityHeaders(headers);
-          S.captureHeaders[id]=safe;
-          migrate.objectStore(IDENTITY_DB_STORE).put({id:String(id),headers:safe});
+          const userOrigin=requestIdentity(safeIdentityHeaders(headers));
+          S.captureIdentities[id]=userOrigin;
+          migrate.objectStore(IDENTITY_DB_STORE).put({id:String(id),user_origin:userOrigin});
         });
         await new Promise((resolve,reject)=>{migrate.oncomplete=resolve;migrate.onerror=()=>reject(migrate.error);migrate.onabort=()=>reject(migrate.error);});
         localStorage.removeItem(LEGACY_IDENTITY_CACHE_KEY);
@@ -817,7 +820,7 @@ function renderInflight(){
   list.forEach(q=>{
     const tr=document.createElement("tr");
     const state=states[list.indexOf(q)];
-    const cells=[q.id||"—",state,activityElapsed(q.timestamp),q.model||"—",(q.method||"POST")+" "+(q.req_path||"—"),headerValue(q.req_headers,"User-Agent"),requestIdentity(q.req_headers,q.remote_ip)];
+    const cells=[q.id||"—",state,activityElapsed(q.timestamp),q.model||"—",(q.method||"POST")+" "+(q.req_path||"—"),q.user_agent||"—",q.user_origin||"—"];
     cells.forEach((v,i)=>{const td=document.createElement("td");td.textContent=v;if(i===1)td.className=state==="executing"?"status-ok":"muted";if(i===3)td.className="model";if(i===2)td.className="muted";tr.appendChild(td);}); rows.appendChild(tr);
   });
 }
@@ -827,7 +830,7 @@ function renderActivityRows(){
   $("activityEmpty").style.display=list.length?"none":"block";
   list.forEach(m=>{
     const t=m.tokens||{}, tr=document.createElement("tr");
-    const status=Number(m.resp_status_code||0), h=S.captureHeaders[m.id]||{}, cells=[m.id||"—",m.timestamp?new Date(m.timestamp).toLocaleString():"—",m.model||"—",status||"—",activityNum(t.cache_tokens,"—"),activityNum(t.input_tokens,"0"),activityNum(t.output_tokens,"0"),activityRate(t.prompt_per_second),activityRate(t.tokens_per_second),activityDuration(m.duration_ms),requestIdentity(h,firstHeaderValue(h,["X-Forwarded-For","X-Real-IP"]))];
+    const status=Number(m.resp_status_code||0), cells=[m.id||"—",m.timestamp?new Date(m.timestamp).toLocaleString():"—",m.model||"—",status||"—",activityNum(t.cache_tokens,"—"),activityNum(t.input_tokens,"0"),activityNum(t.output_tokens,"0"),activityRate(t.prompt_per_second),activityRate(t.tokens_per_second),activityDuration(m.duration_ms),S.captureIdentities[m.id]||"—"];
     cells.forEach((v,i)=>{const td=document.createElement("td");if(i===2){td.className="model";const b=document.createElement("button");b.className="activity-model-link";b.textContent=v;b.onclick=()=>openModelActivity(v);td.appendChild(b);}else{td.textContent=v;}if(i===3)td.className=status>=400?"status-err":"status-ok";tr.appendChild(td);}); rows.appendChild(tr);
   });
   $("activityUpdated").textContent=list.length?"updated "+new Date().toLocaleTimeString():"—";
@@ -881,13 +884,13 @@ function syncActivityMetrics(){
   renderTiles(); drawDecode();
 }
 async function loadCaptureHeaders(list){
-  const pending=list.filter(m=>m.has_capture&&m.id!=null&&!S.captureHeaders[m.id]&&!S.captureLoading.has(m.id));
+  const pending=list.filter(m=>m.has_capture&&m.id!=null&&!S.captureIdentities[m.id]&&!S.captureLoading.has(m.id));
   if(!pending.length) return;
   pending.forEach(m=>S.captureLoading.add(m.id));
   await Promise.all(pending.map(async m=>{
     try{
       const r=await fetch("/api/captures/"+encodeURIComponent(m.id),{cache:"no-store"});
-      if(r.ok){const d=await r.json(); S.captureHeaders[m.id]=safeIdentityHeaders(d.req_headers);await persistIdentityHeaders(m.id,d.req_headers);}
+      if(r.ok){const d=await r.json(); S.captureIdentities[m.id]=String(d.user_origin||"—");await persistIdentityHeaders(m.id,d.user_origin);}
     }catch(e){} finally { S.captureLoading.delete(m.id); }
   }));
   renderActivityRows();
@@ -1403,9 +1406,9 @@ function onMetrics(arr){
 }
 function onInflight(o){
   const rememberIdentity=q=>{
-    if(!q||q.id==null||!q.req_headers||typeof q.req_headers!=="object") return;
-    S.captureHeaders[q.id]=safeIdentityHeaders(q.req_headers);
-    persistIdentityHeaders(q.id,q.req_headers);
+    if(!q||q.id==null||typeof q.user_origin!=="string") return;
+    S.captureIdentities[q.id]=q.user_origin;
+    persistIdentityHeaders(q.id,q.user_origin);
   };
   if(Array.isArray(o&&o.requests)){
     S.inflightRequests=o.requests;

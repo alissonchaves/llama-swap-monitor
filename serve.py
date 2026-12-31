@@ -41,7 +41,7 @@ PROXY_ROUTES = {
 }
 SAFE_IDENTITY_HEADERS = {
     "x-openwebui-user-name", "x-openwebui-user-email",
-    "x-openwebui-user-id", "x-forwarded-for", "x-real-ip",
+    "x-forwarded-for", "x-real-ip",
     "forwarded", "user-agent",
 }
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -393,7 +393,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return bool(re.fullmatch(r"/api/captures/[^/]+", route))
 
     def _capture_metadata(self):
-        """Return identity headers without forwarding prompt-bearing captures."""
+        """Return only the user/origin value shown by the dashboard."""
         try:
             with urllib.request.urlopen(UPSTREAM + self.path, timeout=5) as resp:
                 capture = json.load(resp)
@@ -404,13 +404,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(502, "upstream unreachable")
             return
 
-        # These are the only headers the dashboard uses for user/origin display.
-        # Never return req_body, resp_body, or arbitrary headers from a capture.
-        safe_headers = {
+        headers = {
             key: value for key, value in (capture.get("req_headers") or {}).items()
             if key.lower() in SAFE_IDENTITY_HEADERS and isinstance(value, (str, int, float, bool))
         }
-        self._json({"id": capture.get("id"), "req_headers": safe_headers})
+        self._json({"user_origin": self._user_origin(headers)})
+
+    @staticmethod
+    def _user_origin(headers, remote_ip=None):
+        """Reduce request metadata to the single identity string shown in the UI."""
+        values = {key.lower(): str(value).strip() for key, value in (headers or {}).items()
+                  if value is not None and str(value).strip()}
+        username = values.get("x-openwebui-user-name", "")
+        is_ip = lambda value: bool(re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f:]{3,}", value, re.I))
+        is_email = lambda value: bool(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value))
+        if username and not is_email(username) and not is_ip(username) and not re.search(r"\s", username):
+            return username
+        email = values.get("x-openwebui-user-email", "")
+        if email:
+            return email
+        if username and not is_email(username) and not is_ip(username):
+            return username
+        for key in ("x-forwarded-for", "x-real-ip", "forwarded"):
+            match = re.search(r"(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f:]{3,}", values.get(key, ""), re.I)
+            if match:
+                return match.group(0)
+        return remote_ip or "—"
 
     @staticmethod
     def _activity_row(row):
@@ -505,8 +524,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         def one(row):
             headers = {key: val for key, val in (row.get("req_headers") or {}).items()
                        if key.lower() in SAFE_IDENTITY_HEADERS and isinstance(val, (str, int, float, bool))}
-            return {key: row.get(key) for key in ("id", "timestamp", "model", "method", "req_path", "remote_ip")
-                    if key in row} | {"req_headers": headers}
+            return {key: row.get(key) for key in ("id", "timestamp", "model", "method", "req_path")
+                    if key in row} | {"user_agent": next((val for key, val in headers.items()
+                                                          if key.lower() == "user-agent"), None),
+                    "user_origin": Handler._user_origin(headers, row.get("remote_ip"))}
         if isinstance(value, dict) and isinstance(value.get("requests"), list):
             return {"requests": [one(x) for x in value["requests"]]}
         if isinstance(value, dict) and isinstance(value.get("request"), dict):
